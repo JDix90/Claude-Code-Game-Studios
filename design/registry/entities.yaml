@@ -37,7 +37,7 @@
 #   Each entry: name, status, source, referenced_by[], attributes{}, added, revised
 
 version: 1
-last_updated: ""
+last_updated: "2026-05-01"  # Grid System (#10): F1_border_crossing_cost formula + CELL_SIZE, MIN_CELLS_PER_TERRITORY, MAX_CELLS_PER_TERRITORY constants added
 
 # ─── ENTITIES ────────────────────────────────────────────────────────────────
 # Named game-world objects: enemies, NPCs, characters, factions, bosses.
@@ -48,7 +48,81 @@ last_updated: ""
 # Attribute fields: any key stats that could appear in another GDD
 #   (health, damage, drops, faction, etc.)
 
-entities: []
+entities:
+  - name: infantry
+    status: active
+    source: design/gdd/unit-type-data.md
+    referenced_by:
+      - design/gdd/unit-type-data.md
+      # Future: design/gdd/combat-system.md, design/gdd/unit-movement-system.md,
+      #         design/gdd/territory-claiming.md, design/gdd/settlement-system.md
+    id: "infantry"
+    is_player_unit: true
+    capabilities: [COMBAT, CLAIM, GATHER, BUILD, SCOUT]
+    strength: 3
+    movement_range: 3
+    recruitment_cost: 10        # unit: Gold
+    unlock_requirement:
+      building_type: ""         # sentinel — always available
+      tech_tier: 0              # sentinel — always available
+    tier_availability: MVP
+    token_asset_path: "res://assets/art/tokens/infantry.png"
+    notes: "MVP starting unit. Multi-role — the only recruitable unit in MVP.
+      Recruitment cost = 10 Gold per unit (minimal resource layer added to MVP
+      2026-04-29). Strength used as denominator in F3 capture threshold formula."
+    added: "2026-04-29"
+    revised: ""
+
+  - name: TerritoryRecord
+    status: active
+    source: design/gdd/territory-state-system.md
+    referenced_by:
+      - design/gdd/territory-state-system.md
+      # Future: design/gdd/territory-claiming.md, design/gdd/settlement-system.md,
+      #         design/gdd/win-condition-tracker.md, design/gdd/globe-view.md,
+      #         design/gdd/ui-shell.md
+    type: struct
+    fields:
+      territory_id: String         # FK into Map Data territory roster
+      owner_faction_id: String     # faction ID or NEUTRAL_FACTION_ID sentinel "neutral"
+      status: TerritoryStatus      # NEUTRAL=0, SECURED=1, CONTESTED=2
+      contesting_faction_id: String # active contester or NO_CONTESTER_ID sentinel ""
+      settlement_present: bool     # cached from Map Data at init; never mutated
+      is_capital: bool             # cached from Map Data at init; never mutated
+    notes: "Per-territory runtime state record. Owned exclusively by Territory State
+      (#8). All downstream systems (Territory Claiming #13, Settlement #15, Win
+      Condition #16, Globe View #18, UI Shell #21) read TerritoryRecord fields via
+      Territory State's Read API — they never hold independent copies. status field
+      drives Globe View saturation shader: NEUTRAL=flat-paper, SECURED=full-faction-
+      pigment, CONTESTED=desaturated-grey-brown. settlement_present and is_capital
+      are immutable after initialize_match()."
+    added: "2026-04-30"
+    revised: ""
+
+  - name: neutral_garrison
+    status: active
+    source: design/gdd/unit-type-data.md
+    referenced_by:
+      - design/gdd/unit-type-data.md
+      # Future: design/gdd/settlement-system.md, design/gdd/combat-system.md
+    id: "neutral_garrison"
+    is_player_unit: false
+    capabilities: [COMBAT]
+    strength: 5
+    movement_range: 0
+    recruitment_cost: -1        # sentinel — non-recruitable
+    unlock_requirement:
+      building_type: ""
+      tech_tier: 0
+    tier_availability: MVP
+    token_asset_path: "res://assets/art/tokens/neutral_garrison.png"
+    notes: "Defends capturable settlements. Non-recruitable (recruitment_cost=-1).
+      Cannot claim territory (no CLAIM capability — this is intentional and tested
+      by AC-18). is_player_unit=false is the canonical discriminator. Strength=5
+      is the numerator in F3 capture threshold formula — do not tune without
+      verifying F3 ratio is preserved."
+    added: "2026-04-29"
+    revised: ""
 
 # Example (remove when first real entry is added):
 #
@@ -106,7 +180,48 @@ items: []
 #   output_range[min, max], added
 # Optional: expression (the actual formula), notes
 
-formulas: []
+formulas:
+  - name: F1_border_crossing_cost
+    status: active
+    source: design/gdd/grid-system.md
+    referenced_by:
+      - design/gdd/grid-system.md
+      # Future: design/gdd/pathfinding.md (reads pre-computed BorderCellLink.crossing_cost),
+      #         design/gdd/unit-movement-system.md (movement budget validation at borders)
+    variables:
+      - destination_cell.traversal_cost   # float (0.0, 3.0] from BIOME_COST table
+      - adjacency.traversal_cost_modifier # float 0.5–3.0 from Map Data Adjacency record
+    output_range: [0.0, 9.0]              # theoretical max: MOUNTAIN (3.0) × max modifier (3.0)
+    expression: "destination_cell.traversal_cost × adjacency.traversal_cost_modifier"
+    notes: "Pre-computed into BorderCellLink.crossing_cost by Grid System at match start.
+      Pathfinding (#11) reads the pre-computed value — does not recompute at traversal time.
+      Output is unbounded above in theory; practical high values (>3.0) produce effective
+      impassability for Infantry (movement_range=3) without requiring an impassable flag.
+      Worked example: PLAINS→MOUNTAIN HIGHLAND with modifier 2.0 = 6.0 cost (Infantry
+      cannot cross in one turn — two-turn commitment required)."
+    added: "2026-05-01"
+    revised: ""
+
+  - name: F3_settlement_capture_threshold
+    status: active
+    source: design/gdd/unit-type-data.md
+    referenced_by:
+      - design/gdd/unit-type-data.md
+      # Future: design/gdd/settlement-system.md, design/gdd/combat-system.md
+    variables:
+      - neutral_garrison.strength   # numerator — currently 5
+      - infantry.strength           # denominator — currently 3
+    output_range: [1, 10]           # ceil result; practical MVP value = 2
+    expression: "ceil(neutral_garrison.strength / infantry.strength)"
+    notes: "Design reference formula — not executable code. Establishes the
+      minimum number of Infantry units required to defeat a Neutral Garrison
+      defender and capture a Capturable Settlement. Current values give
+      ceil(5/3) = 2. When tuning either strength value, recalculate this formula
+      and verify the result still produces a 2-unit minimum (or deliberately
+      adjust with creative-director sign-off). This ratio embodies the design
+      principle that a single Infantry cannot take a garrison alone."
+    added: "2026-04-29"
+    revised: ""
 
 # Example:
 #
@@ -139,7 +254,143 @@ formulas: []
 #
 # Required fields: name, status, source, referenced_by, value, unit, added
 
-constants: []
+constants:
+  - name: infantry_strength
+    status: active
+    source: design/gdd/unit-type-data.md
+    referenced_by:
+      - design/gdd/unit-type-data.md
+      - design/gdd/game-session-lifecycle.md   # starting unit count references strength ratio
+      # Future: design/gdd/combat-system.md (uses as denominator in combat resolution)
+    value: 3
+    unit: strength_points
+    notes: "Denominator in F3 settlement capture threshold. Safe tuning range:
+      1–10 (per TK-1 in unit-type-data.md). Increasing this value lowers the
+      capture threshold — verify ceil(neutral_garrison_strength/infantry_strength)
+      still >= 2 after any change."
+    added: "2026-04-29"
+    revised: ""
+
+  - name: neutral_garrison_strength
+    status: active
+    source: design/gdd/unit-type-data.md
+    referenced_by:
+      - design/gdd/unit-type-data.md
+      # Future: design/gdd/settlement-system.md, design/gdd/combat-system.md
+    value: 5
+    unit: strength_points
+    notes: "Numerator in F3 settlement capture threshold. Deliberately set higher
+      than infantry.strength (5 > 3) so a single Infantry cannot take a garrison.
+      Safe tuning range: 1–10 (per TK-1). If reduced to <=3, F3 breaks the
+      '2 Infantry minimum' design intent."
+    added: "2026-04-29"
+    revised: ""
+
+  - name: infantry_recruitment_cost
+    status: active
+    source: design/gdd/unit-type-data.md
+    referenced_by:
+      - design/gdd/unit-type-data.md
+      - design/gdd/game-session-lifecycle.md   # F1, F3 formulas; C.2.4 recruitment rule
+      # Future: design/gdd/economy-system.md, design/gdd/ui-shell.md (Recruitment Panel)
+    value: 10
+    unit: Gold
+    notes: "Cost to recruit one Infantry unit in MVP. Economy System (#9) must
+      validate this cost is balanced against Gold income rate when it is designed.
+      Safe tuning range: 1–50 (per TK-3). Changing this requires Economy System
+      GDD to be updated with the new cost assumption."
+    added: "2026-04-29"
+    revised: ""
+
+  - name: NEUTRAL_FACTION_ID
+    status: active
+    source: design/gdd/territory-state-system.md
+    referenced_by:
+      - design/gdd/territory-state-system.md
+      # Future: design/gdd/territory-claiming.md, design/gdd/win-condition-tracker.md,
+      #         design/gdd/globe-view.md, design/gdd/settlement-system.md
+    value: "neutral"
+    unit: String_sentinel
+    notes: "Canonical owner ID for an unclaimed territory. All systems that construct
+      or compare faction IDs in ownership context must use this constant — never
+      hardcode the raw string 'neutral'. Defined once in Territory State; all other
+      systems import or reference it. Changing this value requires updating every
+      system that compares against owner_faction_id — treat as an architectural
+      commitment, not a tuning knob."
+    added: "2026-04-30"
+    revised: ""
+
+  - name: starting_gold_per_player
+    status: active
+    source: design/gdd/game-session-lifecycle.md
+    referenced_by:
+      - design/gdd/game-session-lifecycle.md   # C.1 Step 8, F1 example, TK-1
+      # Future: design/gdd/economy-system.md (balance vs. income rate),
+      #         design/gdd/ui-shell.md (Gold display initial state)
+    value: 20
+    unit: Gold
+    notes: "Gold reserve each player faction receives at match initialization
+      (C.1 Step 8). Binary recruit decision on Turn 1: 0, 1, or 2 Infantry.
+      Safe tuning range: 10–30 Gold (per TK-1 — ceiling tightened to 30 to
+      protect Pillar 1 geography dominance on the 5-territory MVP map; values
+      above 30 require a Pillar 1 review). At Tier 2, when Economy System (#9)
+      introduces income, this value becomes less influential — re-tune based
+      on opening-turn tempo playtest data."
+    added: "2026-04-30"
+    revised: ""
+
+  - name: CELL_SIZE
+    status: active
+    source: design/gdd/grid-system.md
+    referenced_by:
+      - design/gdd/grid-system.md
+      # Future: design/gdd/territory-entry-view.md (#19 — uses for overlay cell render dimensions),
+      #         design/gdd/geography-conforming-grid-gen.md (#30 — reference for border cell detection radius)
+    value: 64.0
+    unit: world_units
+    notes: "Side length of each square grid cell in world units. Controls movement
+      granularity and passable cell count per territory. Safe tuning range: 32.0–128.0.
+      Below 32: grid visually cluttered, touch target error-prone (P4 risk). Above 128:
+      4–6 cells per territory, insufficient to express biome cost differentiation (P1 risk).
+      Halving CELL_SIZE halves effective Infantry travel distance per turn — tune together
+      with BIOME_COST values, not independently. Also governs border cell detection radius:
+      cells within CELL_SIZE×1.5 of a shared boundary edge are border candidates."
+    added: "2026-05-01"
+    revised: ""
+
+  - name: MIN_CELLS_PER_TERRITORY
+    status: active
+    source: design/gdd/grid-system.md
+    referenced_by:
+      - design/gdd/grid-system.md
+      # Future: design/gdd/geography-conforming-grid-gen.md (#30 — must satisfy same floor)
+    value: 8
+    unit: cells
+    notes: "Minimum passable cells a territory grid must contain after boundary clipping
+      for generate() to succeed. Below 8: territory is too small or CELL_SIZE too large —
+      generation fails and match initialization halts. Safe range: 4–20. Above 20 rejects
+      all coarse-grid configurations. Paired with MAX_CELLS_PER_TERRITORY to form the
+      generation validation band [8, 256]."
+    added: "2026-05-01"
+    revised: ""
+
+  - name: MAX_CELLS_PER_TERRITORY
+    status: active
+    source: design/gdd/grid-system.md
+    referenced_by:
+      - design/gdd/grid-system.md
+      # Future: design/gdd/territory-entry-view.md (#19 — draw call budget depends on this ceiling),
+      #         design/gdd/geography-conforming-grid-gen.md (#30 — must not exceed this)
+    value: 256
+    unit: cells
+    notes: "Maximum passable cells a territory grid may contain. Protects Web memory and
+      Compatibility renderer draw-call budget for Territory Entry View overlay rendering.
+      Safe range: 64–512. At 512 with an 80-territory Tier 3 map, total overlay cells
+      reach 40,960 — beyond Web budget. Do not reduce below 128 without measuring Tier 3
+      cell counts. Paired with MIN_CELLS_PER_TERRITORY to form the generation validation
+      band [8, 256]."
+    added: "2026-05-01"
+    revised: ""
 
 # Example:
 #
